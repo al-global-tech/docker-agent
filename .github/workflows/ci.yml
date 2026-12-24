@@ -119,6 +119,7 @@ jobs:
           ./scripts/ci-report-failures-test.sh
           ./scripts/test-race-ci-test.sh
           ./scripts/models-delta-test.sh
+          ./scripts/workflow-lint-test.sh
 
       - name: GitHub Actions
         uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
@@ -399,13 +400,16 @@ jobs:
 
   # Builds the image and the sandbox template, on Build Cloud whenever the run
   # can authenticate to Docker Hub: both platforms natively on one runner.
-  # main, v* tags and `image_mode: auto` dispatches on main push by digest,
-  # untagged; every other run builds into the cache only. Runs that cannot
-  # authenticate (PRs from forks, PRs opened by Dependabot and other bots
-  # running with a read-only token, CI in a fork of this repo) fall back to a
-  # plain builder on the runner, linux/amd64 only, nothing pushed, so the
-  # Dockerfile is still exercised. Not gated on the test jobs: nothing
-  # user-visible moves until `publish`.
+  # main, v* tags and `image_mode: auto` dispatches on main push to the
+  # internal, unsupported `:ci-staging` tag (an explicit tag avoids Buildx's
+  # multi-node merge ignoring `push-by-digest=true` and writing `:latest`);
+  # every other run builds into the cache only. Runs that cannot authenticate
+  # (PRs from forks, PRs opened by Dependabot and other bots running with a
+  # read-only token, CI in a fork of this repo) fall back to a plain builder on
+  # the runner, linux/amd64 only, nothing pushed, so the Dockerfile is still
+  # exercised. Not gated on the test jobs: only `:ci-staging` updates here;
+  # `:edge`, version tags and `:latest` move only in `publish` from the
+  # immutable digests emitted by this job.
   image:
     needs: changes
     if: >-
@@ -459,8 +463,8 @@ jobs:
           if [[ "$PUBLISH" == true ]]; then
             {
               echo "publish=true"
-              echo "image-outputs=type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true"
-              echo "template-outputs=type=image,name=${TEMPLATE},push-by-digest=true,name-canonical=true,push=true"
+              echo "image-outputs=type=image,name=${IMAGE}:ci-staging,push=true"
+              echo "template-outputs=type=image,name=${TEMPLATE}:ci-staging,push=true"
               echo "provenance=mode=max"
               echo "git-tag=${GITHUB_REF_NAME}"
               echo "git-commit=${GITHUB_SHA}"
@@ -537,6 +541,9 @@ jobs:
           context: .
           target: template
           platforms: ${{ steps.mode.outputs.platforms }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           load: false
           github-token: ''
           sbom: ${{ steps.mode.outputs.publish }}
@@ -564,11 +571,14 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
           jq -e '[.[] | .result] | all(. == "success" or . == "skipped")' <<< "$RESULTS" >/dev/null
 
-  # Moves tags onto the digests pushed by `image` once the gate is green. On
-  # main only edge moves; on a v* tag the version tag and the floating latest
-  # tag that sandboxes pull by default.
+  # Moves tags onto the exact immutable digests output by `image` once `gate`
+  # and `image` succeed (never by reading `:ci-staging`, so concurrent runs
+  # cannot cross-promote). `!cancelled()` avoids GitHub Actions' implicit
+  # `success()`, which evaluates to false when merge-queue caching skips
+  # `lint`/test ancestors of `gate`. On main only `:edge` moves; on a v* tag
+  # the version tag and `:latest` move.
   publish:
-    if: needs.image.outputs.publish == 'true'
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.image.result == 'success' && needs.image.outputs.publish == 'true' }}
     needs: [ gate, image ]
     permissions:
       contents: read
@@ -601,6 +611,7 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           : "${IMAGE_DIGEST:?image produced no digest}"
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid image digest: $IMAGE_DIGEST" >&2; exit 1; }
           mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           args=()
           for tag in "${tags[@]}"; do args+=(-t "$tag"); done
@@ -610,6 +621,7 @@ jobs:
       - name: Tag template
         run: |
           : "${TEMPLATE_DIGEST:?image produced no template digest}"
+          [[ "$TEMPLATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid template digest: $TEMPLATE_DIGEST" >&2; exit 1; }
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             version="${GITHUB_REF_NAME#v}"
             tags=(-t "${TEMPLATE}:${version}" -t "${TEMPLATE}:latest")

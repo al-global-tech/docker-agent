@@ -2,7 +2,7 @@
 # scripts/workflow-lint.sh — project-specific invariants on
 # .github/workflows/*.yml that actionlint does not enforce.
 #
-# Three checks, each tied to a documented incident or AGENTS.md entry:
+# Four checks, each tied to a documented incident or AGENTS.md entry:
 #
 #   1. concurrency:           every PR-triggered workflow declares a
 #                             concurrency: group (AGENTS.md §
@@ -20,7 +20,27 @@
 #                             `github.event.issue.type` family from
 #                             PR #2645 (the `issues: labeled` payload
 #                             carries no `type` field, so the workflow
-#                             never runs).
+#                             never runs);
+#
+#   4. image-output-push:     targeted regression guard (via ./scripts/workflowlint)
+#                             over `docker/build-push-action` steps in
+#                             .github/workflows/*.{yml,yaml} and
+#                             .github/actions/*/action.{yml,yaml}: rejects
+#                             pushing `type=image`/`type=registry` outputs with
+#                             `push-by-digest=true`, untagged/digest-only/dynamic
+#                             names, or `:latest`, and validates `with.tags` on
+#                             implicit `with.push` pushes and whenever combined
+#                             with a pushing image exporter (Buildx overrides
+#                             `name=` with `--tag`). Supports static `with:`
+#                             inputs and pure `${{ steps.<id>.outputs.<key> }}`
+#                             references (matched case-insensitively) to prior
+#                             POSIX `run:` steps using simple single-line
+#                             `echo "<key>=<value>"` writes without backslash
+#                             escapes; fails closed on ambiguous/unsupported
+#                             expressions or shell constructs in referenced
+#                             producers. Direct `docker build` shell commands,
+#                             external scripts, Bake files, and runtime env
+#                             values are outside static scope.
 #
 # Failures print the file:line of the offending construct and the
 # rule that fired. The script exits non-zero on any finding so CI
@@ -29,14 +49,16 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
 # Allow running from any directory: prefer cwd if it already has
 # .github/workflows, else jump to the project root relative to the
-# script's own location. Tests can `cp` the script next to a fixture
-# tree without needing to exec from the project root.
+# script's own location.
 if [ -d ".github/workflows" ]; then
   :
 else
-  cd "$(dirname "$0")/.."
+  cd "$REPO_ROOT"
 fi
 
 WORKFLOWS_DIR=".github/workflows"
@@ -74,12 +96,12 @@ note() {
 # and deduplication happens downstream in pr-review.yml). See PR #2789.
 for f in "$WORKFLOWS_DIR"/*.yml "$WORKFLOWS_DIR"/*.yaml; do
   [ -e "$f" ] || continue
-  
+
   # Skip pr-review-trigger.yml
   if [[ "$f" == *"pr-review-trigger.yml" ]]; then
     continue
   fi
-  
+
   if grep -qE '\bpull_request\b' "$f"; then
     if ! grep -qE '^\s*concurrency:' "$f"; then
       note "$f" "PR-triggered workflow has no concurrency: block (AGENTS.md § GitHub Actions)"
@@ -148,6 +170,36 @@ for ref in "${broken_refs[@]}"; do
     note "$file:$lineno" "$ref is not a real event-payload field — see PR #2645 post-mortem"
   done <<< "$matches"
 done
+
+# Check 4: targeted regression guard on `docker/build-push-action` outputs.
+#
+# Multi-node Buildx merges ignore `push-by-digest=true` and default untagged
+# names to `:latest`, silently overwriting `:latest` before `gate` finishes.
+# Pushing to an explicit staging tag (e.g. `:ci-staging`) and promoting the
+# returned immutable digest after `gate` avoids this.
+#
+# Delegated to ./scripts/workflowlint (Go + github.com/goccy/go-yaml). See its
+# package doc for the exact supported scope and fail-closed boundaries: it
+# checks `docker/build-push-action` steps (static `with:` inputs and simple
+# single-line `echo "<key>=<value>"` step-output producers) and does not parse
+# arbitrary Bash, direct `docker build` commands, external scripts, Bake files,
+# or runtime environment values.
+image_check_rc=0
+if [ -n "${WORKFLOW_LINT_IMAGE_CHECK:-}" ]; then
+  image_check_out="$("$WORKFLOW_LINT_IMAGE_CHECK" -root "$PWD")" || image_check_rc=$?
+else
+  image_check_out="$(go run -C "$REPO_ROOT" ./scripts/workflowlint -root "$PWD")" || image_check_rc=$?
+fi
+
+if [ -n "$image_check_out" ]; then
+  while IFS= read -r finding; do
+    [ -n "$finding" ] || continue
+    printf '%s\n' "$finding" >&2
+    errors=$((errors + 1))
+  done <<< "$image_check_out"
+elif [ "$image_check_rc" -ne 0 ]; then
+  note "workflowlint" "image-output check failed with exit status $image_check_rc"
+fi
 
 if [ "$errors" -gt 0 ]; then
   printf '\nworkflow-lint: %d issue(s) found\n' "$errors" >&2

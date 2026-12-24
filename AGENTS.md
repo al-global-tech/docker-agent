@@ -171,4 +171,19 @@ commit with a GPG or SSH key; `-s` adds the `Signed-off-by` trailer for the DCO.
   (no checkout needed): `setup-go` (Go, Task, per-job
   cache), `setup-hugo`, `setup-buildx` (Hub OIDC login and builder). Pin tool
   versions there, not in workflows
-- `scripts/workflow-lint.sh` enforces the above and runs in the `lint` job
+- The `image` job pushes `docker/docker-agent:ci-staging` and
+  `docker/docker-agent-sbx-templates:ci-staging` before `gate` finishes, then
+  `publish` promotes each run's immutable digest to `:edge` (on `main`) or
+  the version tag and `:latest` (on `v*` tags). `:ci-staging` is internal,
+  moving, ungated, and unsupported; the explicit tag works around Buildx
+  multi-node merges ignoring `push-by-digest=true` and writing `:latest`.
+  Jobs downstream of `gate` that must still run when merge-queue caching skips
+  `lint`/test jobs must use `!cancelled()` with explicit `needs.<job>.result`
+  checks instead of relying on GitHub Actions' implicit `success()`
+- `scripts/workflow-lint.sh` runs in the `lint` job and enforces concurrency
+  groups on PR workflows, 40-char SHA pinning on third-party `uses:`, the
+  broken event-payload deny list, and a targeted regression guard on
+  `docker/build-push-action` image outputs (static `with:` inputs and simple
+  single-line `echo "<key>=<value>"` step-output producers; does not parse
+  arbitrary Bash, direct `docker build` commands, external scripts, Bake files,
+  runtime env values, or downstream job `if:` conditions)
